@@ -127,11 +127,20 @@ class PipelineService : Service() {
         if (apiKey.isBlank()) throw IllegalStateException("Gemini API key အရင် ထည့်ပါ")
         val p = prepare(videoUri)
         val gemini = GeminiClient(apiKey, Settings.model(this))
-        val resume = Settings.resume(this)
+        val mode = Settings.scriptMode(this)
+        // Switching script mode invalidates saved analysis/script for this video.
+        val modeFile = java.io.File(p.store.dir, "script_mode.txt")
+        val savedMode = modeFile.takeIf { it.exists() }?.readText()?.trim()?.toIntOrNull()
+        val resume = Settings.resume(this) && (savedMode == null || savedMode == mode)
+        if (!resume && savedMode != null && savedMode != mode)
+            PipelineState.log("Script ပုံစံ ပြောင်းထားလို့ အရင်မှတ်ထားတာတွေ မသုံးဘဲ အသစ်လုပ်မယ်")
+        modeFile.writeText(mode.toString())
         PipelineState.log("Video: ${p.info.summary().replace("\n", " • ")}")
         PipelineState.log("Clip ${p.clips.size} ပိုင်း (${Settings.clipMinutes(this)} မိနစ်စီ)")
 
         // ----- Phase 1: upload + read every clip, collect scene notes -----
+        PipelineState.log(if (mode == 1) "Script ပုံစံ: Original အတိအကျ (စကားပြော ဘာသာပြန်)"
+                          else "Script ပုံစံ: Recap (တစ်ကားလုံး ကြည့်ပြီး ဇာတ်ကြောင်းပြော)")
         PipelineState.log("အဆင့် ၁: clip အားလုံး Gemini တင်ပြီး ဖတ်မယ် (script မရေးသေးပါ)")
         val analyses = mutableListOf<ClipAnalysis>()
         p.clips.forEachIndexed { i, (startMs, endMs) ->
@@ -166,7 +175,7 @@ class PipelineService : Service() {
                             baseProgress + 25 / p.clips.size)
                         uploaded = gemini.uploadVideo(clipFile, "recap_clip_${i + 1}.mp4")
                         val reply = gemini.generateFromVideo(
-                            uploaded, analysisPrompt(i, p.clips.size, startMs, endMs))
+                            uploaded, analysisPrompt(i, p.clips.size, startMs, endMs, mode))
                         val (scenes, summary) = parseGeminiSegments(reply, i, startMs, endMs)
                         if (scenes.isEmpty()) throw IllegalStateException("အပိုင်း ${i + 1} ဖတ်တာ အလွတ် ပြန်လာပါတယ်")
                         val analysis = ClipAnalysis(summary, scenes)
@@ -208,7 +217,7 @@ class PipelineService : Service() {
                 "[${(s.startMs - startMs) / 1000}-${(s.endMs - startMs) / 1000}s] ${s.script}"
             }
             val reply = gemini.generateText(
-                scriptPrompt(i, p.clips.size, outline, scenesText, previousTail))
+                scriptPrompt(i, p.clips.size, outline, scenesText, previousTail, mode))
             val (segments, _) = parseGeminiSegments(reply, i, startMs, endMs)
             if (segments.isEmpty()) throw IllegalStateException("အပိုင်း ${i + 1} script အလွတ် ပြန်လာပါတယ်")
             SyncStore.save(p.store, i, segments)
