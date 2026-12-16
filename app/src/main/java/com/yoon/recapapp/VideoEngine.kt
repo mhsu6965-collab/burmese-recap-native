@@ -38,7 +38,7 @@ import kotlin.coroutines.resumeWithException
 object VideoEngine {
 
     /**
-     * Make the small clip that is sent to Gemini: 360p, 15fps, low bitrate.
+     * Make the small clip that is sent to Gemini: 320p, 12fps, low bitrate.
      * A 5-minute clip is roughly 15-20 MB instead of hundreds of MB, which is
      * what keeps uploads fast and Gemini quota low.
      */
@@ -51,7 +51,7 @@ object VideoEngine {
         outFile: File,
         onProgress: (Int) -> Unit,
     ) {
-        val targetShort = minOf(360, sourceShortSide).let { if (it % 2 == 1) it - 1 else it }
+        val targetShort = minOf(320, sourceShortSide).let { if (it % 2 == 1) it - 1 else it }
         val mediaItem = MediaItem.Builder()
             .setUri(source)
             .setClippingConfiguration(
@@ -61,13 +61,13 @@ object VideoEngine {
                     .build()
             ).build()
         val edited = EditedMediaItem.Builder(mediaItem)
-            .setFrameRate(15)
+            .setFrameRate(12)
             .setEffects(Effects(emptyList(), listOf(Presentation.createForShortSide(targetShort))))
             .build()
         val composition = Composition.Builder(
             EditedMediaItemSequence.withAudioAndVideoFrom(listOf(edited))
         ).build()
-        runTransformer(context, composition, outFile, videoBitrate = 450_000,
+        runTransformer(context, composition, outFile, videoBitrate = 320_000,
             audioBitrate = 64_000, onProgress)
     }
 
