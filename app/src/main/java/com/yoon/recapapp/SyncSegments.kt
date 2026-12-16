@@ -151,3 +151,40 @@ private fun fallbackSegments(
         SyncSegment(clipIndex, i, cursor, end, script).also { cursor = end }
     }
 }
+
+
+/** Phase 1 result for one clip: scene descriptions + short summary. */
+data class ClipAnalysis(
+    val summary: String,
+    val scenes: List<SyncSegment>, // script field holds the scene description
+)
+
+object AnalysisStore {
+    fun file(store: ProjectStore, clipIndex: Int) =
+        File(store.dir, "analysis_%02d.json".format(clipIndex))
+
+    fun save(store: ProjectStore, clipIndex: Int, analysis: ClipAnalysis) {
+        val arr = JSONArray()
+        analysis.scenes.forEach { s ->
+            arr.put(JSONObject()
+                .put("startMs", s.startMs).put("endMs", s.endMs).put("desc", s.script))
+        }
+        file(store, clipIndex).writeText(
+            JSONObject().put("summary", analysis.summary).put("scenes", arr).toString())
+    }
+
+    fun load(store: ProjectStore, clipIndex: Int): ClipAnalysis? {
+        val f = file(store, clipIndex)
+        if (!f.exists() || f.length() == 0L) return null
+        return runCatching {
+            val root = JSONObject(f.readText())
+            val arr = root.getJSONArray("scenes")
+            val scenes = (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                SyncSegment(clipIndex, i, o.getLong("startMs"), o.getLong("endMs"),
+                    o.getString("desc"))
+            }.filter { it.script.isNotBlank() }
+            ClipAnalysis(root.optString("summary"), scenes)
+        }.getOrNull()?.takeIf { it.scenes.isNotEmpty() }
+    }
+}
