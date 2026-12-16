@@ -151,6 +151,24 @@ object Settings {
     fun rate(c: Context) = prefs(c).getInt("rate", 0)       // percent -50..+50
     fun pitch(c: Context) = prefs(c).getInt("pitch", 0)     // Hz -50..+50
     fun resume(c: Context) = prefs(c).getBoolean("resume", true)
+
+    // Blur band + subtitle placement (fractions of frame height, from preview)
+    fun blurEnabled(c: Context) = prefs(c).getBoolean("blur_on", true)
+    fun blurTop(c: Context) = prefs(c).getFloat("blur_top", 0.80f)
+    fun blurHeight(c: Context) = prefs(c).getFloat("blur_h", 0.12f)
+    fun subtitleEnabled(c: Context) = prefs(c).getBoolean("sub_on", true)
+    fun subtitleY(c: Context) = prefs(c).getFloat("sub_y", 0.86f)
+    fun subtitleSize(c: Context) = prefs(c).getInt("sub_size", 20)
+
+    fun saveOverlay(c: Context, blurOn: Boolean, blurTop: Float, blurH: Float,
+                    subOn: Boolean, subY: Float, subSize: Int) {
+        prefs(c).edit()
+            .putBoolean("blur_on", blurOn).putFloat("blur_top", blurTop)
+            .putFloat("blur_h", blurH)
+            .putBoolean("sub_on", subOn).putFloat("sub_y", subY)
+            .putInt("sub_size", subSize)
+            .apply()
+    }
     fun lastVideoUri(c: Context) = prefs(c).getString("last_video", null)
 
     fun save(c: Context, key: String, model: String, clipMin: Int, res: Int,
