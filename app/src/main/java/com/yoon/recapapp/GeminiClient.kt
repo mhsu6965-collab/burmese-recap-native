@@ -99,11 +99,17 @@ class GeminiClient(private val apiKey: String, private val model: String) {
     }
 
     suspend fun generateFromVideo(uploaded: Uploaded, prompt: String): String =
+        generate(JSONArray()
+            .put(JSONObject().put("file_data", JSONObject()
+                .put("mime_type", "video/mp4").put("file_uri", uploaded.uri)))
+            .put(JSONObject().put("text", prompt)))
+
+    /** Text-only request (phase 2: script writing from the full outline). */
+    suspend fun generateText(prompt: String): String =
+        generate(JSONArray().put(JSONObject().put("text", prompt)))
+
+    private suspend fun generate(parts: JSONArray): String =
         withContext(Dispatchers.IO) {
-            val parts = JSONArray()
-                .put(JSONObject().put("file_data", JSONObject()
-                    .put("mime_type", "video/mp4").put("file_uri", uploaded.uri)))
-                .put(JSONObject().put("text", prompt))
             val payload = JSONObject()
                 .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
                 .put("generationConfig", JSONObject()
@@ -226,5 +232,74 @@ start/end က clip အစကနေ စက္ကန့်နဲ့ ရေတွ�
 JSON ပြီးရင် နောက်ဆုံးမှာ ဒီအတိုင်း ခွဲရေးပါ:
 ===SUMMARY===
 နောက်အပိုင်းဆက်ဖို့ အကျဉ်းချုပ် ၃-၅ ကြောင်း + ဇာတ်ကောင်နာမည်စာရင်း
+""".trimIndent()
+}
+
+
+/**
+ * Phase 1 prompt: watch the clip and report what happens, scene by scene.
+ * No narration yet — every clip is read first so the script (phase 2) is
+ * written knowing the whole story.
+ */
+fun analysisPrompt(partIndex: Int, partCount: Int, startMs: Long, endMs: Long): String {
+    val clipSeconds = ((endMs - startMs) / 1000).toInt()
+    return """
+ဒီ video clip ကို သေချာကြည့်ပြီး ဖြစ်ပျက်တာတွေကို မှတ်တမ်းတင်ပါ။ ဒါက ${fmtDuration(startMs)} - ${fmtDuration(endMs)} (အပိုင်း ${partIndex + 1}/$partCount၊ စုစုပေါင်း $clipSeconds စက္ကန့်) ပါ။ Script မရေးပါနဲ့ဦး — အချက်အလက်ပဲ စုပါ။
+
+- Clip ကို မြင်ကွင်းအလိုက် အပိုင်းငယ်တွေ ခွဲပါ။ တစ်ပိုင်းကို ၁၀-၃၀ စက္ကန့် ထားပါ
+- အပိုင်းငယ်တိုင်းမှာ: ဘယ်သူတွေ ပါလဲ (နာမည်သိရင် နာမည်၊ မသိရင် အသွင်အပြင်)၊ ဘာလုပ်နေလဲ၊ ဘာစကားပြောလဲ (အဓိပ္ပာယ်)၊ ခံစားချက်နဲ့ အရေးကြီးအသေးစိတ်တွေကို မြန်မာလို အသေးစိတ် ရေးပါ
+- အပိုင်းငယ်တွေ အချိန်အဆက်မပြတ် ဖြစ်ရမယ်: ပထမအပိုင်း start=0၊ နောက်ဆုံးအပိုင်း end=$clipSeconds
+- Clip ထဲမှာ တကယ်ဖြစ်တာပဲ ရေးပါ၊ မထွင်ပါနဲ့
+
+အဖြေပုံစံ — ဒီ JSON array အတိုင်းပဲ ပြန်ပါ:
+[{"start":0,"end":20,"script":"မြင်ကွင်း အသေးစိတ်..."},{"start":20,"end":45,"script":"..."}]
+start/end က clip အစကနေ စက္ကန့်နဲ့ ရေတွက်ထားတာ ဖြစ်ရမယ်။
+
+JSON ပြီးရင် နောက်ဆုံးမှာ ဒီအတိုင်း ခွဲရေးပါ:
+===SUMMARY===
+ဒီအပိုင်း အကျဉ်းချုပ် ၂-၃ ကြောင်း + ဇာတ်ကောင်နာမည်စာရင်း
+""".trimIndent()
+}
+
+/**
+ * Phase 2 prompt: all clips have been read, so write this clip's narration
+ * with the full story outline in view — names and plot stay consistent.
+ */
+fun scriptPrompt(
+    partIndex: Int,
+    partCount: Int,
+    outline: String,
+    scenesText: String,
+    previousTail: String,
+): String {
+    val continuity = if (previousTail.isBlank())
+        "ဒါက ဇာတ်လမ်းရဲ့ အစပိုင်းပါ။ ဇာတ်လမ်းအစကနေ စပြောပါ။"
+    else
+        "အရင်အပိုင်း script အဆုံး:\n$previousTail\nအဲဒီကနေ ချောမွေ့အောင် ဆက်ရေးပါ၊ ပြန်မပြောပါနဲ့။"
+    return """
+မင်းက မြန်မာ movie recap narrator ပါ။ ဇာတ်လမ်းတစ်ပုဒ်လုံးကို ဖတ်ပြီးပါပြီ — အောက်က အကျဉ်းချုပ်က ဇာတ်လမ်းအစအဆုံးပါ။ အခု အပိုင်း ${partIndex + 1}/$partCount အတွက် script ရေးပါ။
+
+ဇာတ်လမ်းတစ်ပုဒ်လုံး အကျဉ်းချုပ်:
+$outline
+
+$continuity
+
+ဒီအပိုင်းရဲ့ မြင်ကွင်းအသေးစိတ် (အချိန်က ဒီအပိုင်းအစကနေ စက္ကန့်):
+$scenesText
+
+အရေးကြီးဆုံး — ရုပ်နဲ့အသံ ကိုက်ဖို့:
+- မြင်ကွင်းတိုင်းအတွက် script တစ်ပိုင်းစီ ရေးပါ။ start/end ကို အပေါ်က မြင်ကွင်းအချိန်အတိုင်း အတိအကျ သုံးပါ
+- အပိုင်းငယ်တိုင်းမှာ အဲဒီအချိန်မှာ မျက်နှာပြင်ပေါ် တကယ်ဖြစ်နေတာကိုပဲ ပြောပါ။ နောက်ပိုင်း ဇာတ်သိမ်းကို ကြိုမဖော်ပါနဲ့
+- Script အရှည်ကို မြင်ကွင်းအရှည်နဲ့ ကိုက်အောင် ရေးပါ: ၁ စက္ကန့်ကို စာလုံး ၈-၉ လုံးနှုန်း (ဥပမာ ၂၀ စက္ကန့် မြင်ကွင်း = စာလုံး ၁၆၀-၁၈၀ လုံး)
+- ဇာတ်ကောင်နာမည်တွေကို အကျဉ်းချုပ်ထဲကအတိုင်း တသမတ်တည်း သုံးပါ
+
+ရေးနည်း:
+- တတိယပုဂ္ဂိုလ် ဇာတ်ကြောင်းပြောပုံစံ၊ စာပေဆန်တဲ့ အတိတ်ကာလ (…ခဲ့ပါတယ်)
+- စကားပြောတွေကို သွယ်ဝိုက်ပြီး ပြောပါ (…လို့ ပြောခဲ့ပါတယ်)
+- အပိုင်းငယ်တွေ ဆက်ဖတ်ရင် ဇာတ်လမ်းတစ်ပုဒ်လို ချောမွေ့ရမယ် (အဲဒီအချိန်မှာပဲ / ဒါပေမဲ့ စသည် သုံးပါ)
+- "clip" "video" "စာတန်း" "camera" မသုံးပါနဲ့
+
+အဖြေပုံစံ — ဒီ JSON array အတိုင်းပဲ ပြန်ပါ၊ တခြားစာ မထည့်ပါနဲ့:
+[{"start":0,"end":20,"script":"..."},{"start":20,"end":45,"script":"..."}]
 """.trimIndent()
 }
