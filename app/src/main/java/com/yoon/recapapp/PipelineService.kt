@@ -235,8 +235,21 @@ class PipelineService : Service() {
         PipelineState.setStatus("${resolution}p render လုပ်နေတယ် (hardware encoder)", 0)
         PipelineState.log("Render: ${pieces.size} မြင်ကွင်း၊ ရုပ်ကို အသံနဲ့ တစ်ခုချင်း ညှိမယ်")
 
+        val overlay = OverlayOptions(
+            blurEnabled = Settings.blurEnabled(this),
+            blurTop = Settings.blurTop(this),
+            blurHeight = Settings.blurHeight(this),
+            subtitleEnabled = Settings.subtitleEnabled(this),
+            subtitleY = Settings.subtitleY(this),
+            subtitleSize = Settings.subtitleSize(this),
+            cues = buildSubtitleCues(pieces.map { it.segment to it.audioMs }),
+        )
+        if (overlay.blurEnabled) PipelineState.log(
+            "Blur: အပေါ်က ${(overlay.blurTop * 100).toInt()}% နေရာ၊ အမြင့် ${(overlay.blurHeight * 100).toInt()}%")
+        if (overlay.subtitleEnabled) PipelineState.log(
+            "မြန်မာစာတန်းထိုး: cue ${overlay.cues.size} ခု၊ နေရာ ${(overlay.subtitleY * 100).toInt()}%")
         val actualShort = VideoEngine.renderFinal(
-            this, videoUri, pieces, resolution, p.info.shortSide, outFile) { pct ->
+            this, videoUri, pieces, resolution, p.info.shortSide, outFile, overlay) { pct ->
             PipelineState.setStatus("Render $pct%", pct)
             notify("Recap render လုပ်နေပါတယ်", "$pct%")
         }
