@@ -66,6 +66,7 @@ class MainActivity : Activity() {
     private lateinit var logText: TextView
     private lateinit var openButton: Button
     private lateinit var videoView: VideoView
+    private lateinit var previewFrame: FrameLayout
     private lateinit var previewOverlay: PreviewOverlayView
     private lateinit var previewSeek: SeekBar
     private lateinit var playButton: Button
@@ -79,7 +80,7 @@ class MainActivity : Activity() {
     private lateinit var subLabel: TextView
     private val previewHandler = Handler(Looper.getMainLooper())
 
-    private val clipOptions = listOf(3, 5, 8)
+    private val clipOptions = listOf(1, 2, 3)
     private val resOptions = listOf(720, 1080)
     private val voiceOptions = listOf(
         "Thiha (အမျိုးသား)" to "my-MM-ThihaNeural",
@@ -200,7 +201,7 @@ class MainActivity : Activity() {
 
         // ---- Preview with draggable blur band + subtitle position ----
         add(label("Preview — BLUR နဲ့ စာတန်းကို လက်နဲ့ ဆွဲရွှေ့လို့ရတယ်", 14f, bold = true), 14)
-        val previewFrame = FrameLayout(this).apply {
+        previewFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
@@ -211,7 +212,8 @@ class MainActivity : Activity() {
         }
         videoView = VideoView(this)
         previewOverlay = PreviewOverlayView(this)
-        previewFrame.addView(videoView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        previewFrame.addView(videoView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
+            .apply { gravity = Gravity.CENTER })
         previewFrame.addView(previewOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         (currentCard ?: root).addView(previewFrame,
             LinearLayout.LayoutParams(MATCH_PARENT, dp(240)).apply { topMargin = dp(4) })
@@ -235,8 +237,8 @@ class MainActivity : Activity() {
         add(row(playButton, previewSeek), 4)
 
         card("၂။ Blur + မြန်မာစာတန်းထိုး")
-        blurCheck = CheckBox(this).apply { text = "မူလစာတန်း Blur ဖုံးမယ်"; isChecked = true }
-        subCheck = CheckBox(this).apply { text = "မြန်မာစာတန်းထိုး ထည့်မယ်"; isChecked = true }
+        blurCheck = CheckBox(this).apply { text = "Blur ဖုံးမယ်"; isChecked = true; setTextColor(Color.rgb(38,50,47)) }
+        subCheck = CheckBox(this).apply { text = "စာတန်းထိုး ထည့်မယ်"; isChecked = true; setTextColor(Color.rgb(38,50,47)) }
         add(row(blurCheck, subCheck), 8)
         blurLabel = label("", 13f)
         blurTopSeek = SeekBar(this).apply { max = 95 }
@@ -258,6 +260,11 @@ class MainActivity : Activity() {
         blurCheck.setOnCheckedChangeListener { _, _ -> syncOverlayFromControls(); saveSettings() }
         subCheck.setOnCheckedChangeListener { _, _ -> syncOverlayFromControls(); saveSettings() }
 
+        add(button("↺ Blur / စာတန်းနေရာ reset") {
+            blurTopSeek.progress = 80; blurHeightSeek.progress = 12
+            subYSeek.progress = 86; subSizeSeek.progress = 8
+            syncOverlayFromControls(); updateOverlayLabels(); saveSettings()
+        }, 10)
         card("၃။ ဆက်တင်")
         add(label("Gemini API key (ဖုန်းထဲမှာပဲ သိမ်းတယ်)", 14f, bold = true), 12)
         apiKeyInput = EditText(this).apply {
@@ -266,6 +273,8 @@ class MainActivity : Activity() {
             setSingleLine(true)
             background = rounded(Color.rgb(244, 248, 246), 12f, Color.rgb(210, 224, 218))
             setPadding(dp(14), dp(12), dp(14), dp(12))
+            setTextColor(Color.rgb(38, 50, 47))
+            setHintTextColor(Color.rgb(140, 155, 150))
         }
         add(apiKeyInput, 2)
         add(label("Model (quota ထိရင် flash-lite ပြောင်းသုံးလို့ရ)", 14f, bold = true))
@@ -273,6 +282,8 @@ class MainActivity : Activity() {
             setSingleLine(true)
             background = rounded(Color.rgb(244, 248, 246), 12f, Color.rgb(210, 224, 218))
             setPadding(dp(14), dp(12), dp(14), dp(12))
+            setTextColor(Color.rgb(38, 50, 47))
+            setHintTextColor(Color.rgb(140, 155, 150))
         }
         add(modelInput, 2)
 
@@ -296,7 +307,7 @@ class MainActivity : Activity() {
         speedSeek.setOnSeekBarChangeListener(seekListener)
         pitchSeek.setOnSeekBarChangeListener(seekListener)
 
-        resumeCheck = CheckBox(this).apply {
+        resumeCheck = CheckBox(this).apply { setTextColor(Color.rgb(38,50,47))
             text = "Resume — ပြီးထားတဲ့ အပိုင်းတွေ ကျော်သွားမယ် (limit သက်သာ)"
             isChecked = true
         }
@@ -334,6 +345,8 @@ class MainActivity : Activity() {
             textSize = 14f
             background = rounded(Color.rgb(250, 251, 248), 12f, Color.rgb(220, 230, 226))
             setPadding(dp(14), dp(12), dp(14), dp(12))
+            setTextColor(Color.rgb(38, 50, 47))
+            setHintTextColor(Color.rgb(140, 155, 150))
         }
         add(scriptEditor, 2)
         add(row(
@@ -468,7 +481,16 @@ class MainActivity : Activity() {
         videoInfo = runCatching { probeVideo(this, uri) }.getOrNull()
         videoInfoText.text = videoInfo?.summary() ?: "Video ဖတ်မရပါ"
         videoInfo?.let { info ->
-            if (info.height > 0) previewOverlay.videoAspect = info.width.toFloat() / info.height
+            if (info.height > 0) {
+                val aspect = info.width.toFloat() / info.height
+                previewOverlay.videoAspect = aspect
+                // Keep the original ratio: size the preview frame to the video.
+                val frameWidth = resources.displayMetrics.widthPixels - dp(60)
+                val frameHeight = (frameWidth / aspect).toInt().coerceIn(dp(180), dp(480))
+                previewFrame.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, frameHeight)
+                    .apply { topMargin = dp(4) }
+                previewFrame.requestLayout()
+            }
             previewOverlay.invalidate()
         }
         runCatching {
