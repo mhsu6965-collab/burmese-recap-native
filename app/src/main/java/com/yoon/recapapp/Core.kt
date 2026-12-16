@@ -144,8 +144,13 @@ object Settings {
     fun prefs(c: Context) = c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
     fun apiKey(c: Context) = prefs(c).getString("gemini_key", "") ?: ""
-    fun model(c: Context) = prefs(c).getString("model", "gemini-2.5-flash") ?: "gemini-2.5-flash"
-    fun clipMinutes(c: Context) = prefs(c).getInt("clip_min", 5)
+    fun model(c: Context): String {
+        val saved = prefs(c).getString("model", null)
+        // gemini-2.5-flash was retired for new users (HTTP 404) — migrate.
+        return if (saved.isNullOrBlank() || saved == "gemini-2.5-flash" ||
+            saved == "gemini-2.5-flash-lite") "gemini-3.5-flash-lite" else saved
+    }
+    fun clipMinutes(c: Context) = prefs(c).getInt("clip_min_v2", 1).coerceIn(1, 3)
     fun resolution(c: Context) = prefs(c).getInt("resolution", 720)
     fun voice(c: Context) = prefs(c).getString("voice", "my-MM-ThihaNeural") ?: "my-MM-ThihaNeural"
     fun rate(c: Context) = prefs(c).getInt("rate", 0)       // percent -50..+50
@@ -175,8 +180,8 @@ object Settings {
              voice: String, rate: Int, pitch: Int, resume: Boolean, videoUri: String?) {
         prefs(c).edit()
             .putString("gemini_key", key.trim())
-            .putString("model", model.trim().ifBlank { "gemini-2.5-flash" })
-            .putInt("clip_min", clipMin).putInt("resolution", res)
+            .putString("model", model.trim().ifBlank { "gemini-3.5-flash-lite" })
+            .putInt("clip_min_v2", clipMin).putInt("resolution", res)
             .putString("voice", voice).putInt("rate", rate).putInt("pitch", pitch)
             .putBoolean("resume", resume)
             .putString("last_video", videoUri)
