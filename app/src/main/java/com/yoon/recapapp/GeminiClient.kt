@@ -1,0 +1,230 @@
+package com.yoon.recapapp
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
+import okio.source
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
+
+/**
+ * Gemini via REST (no heavy SDK).
+ * Video clips go through the Files API (resumable upload, streamed from disk,
+ * never loaded into RAM), then generateContent references the file URI.
+ * 429/503 are retried with backoff so a free-tier limit pauses instead of failing.
+ */
+class GeminiClient(private val apiKey: String, private val model: String) {
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(300, TimeUnit.SECONDS)
+        .writeTimeout(300, TimeUnit.SECONDS)
+        .build()
+
+    private val base = "https://generativelanguage.googleapis.com"
+
+    data class Uploaded(val name: String, val uri: String)
+
+    suspend fun uploadVideo(file: File, displayName: String): Uploaded =
+        withContext(Dispatchers.IO) {
+            // 1) Start resumable session
+            val meta = JSONObject().put("file", JSONObject().put("display_name", displayName))
+            val startReq = Request.Builder()
+                .url("$base/upload/v1beta/files")
+                .header("x-goog-api-key", apiKey)
+                .header("X-Goog-Upload-Protocol", "resumable")
+                .header("X-Goog-Upload-Command", "start")
+                .header("X-Goog-Upload-Header-Content-Length", file.length().toString())
+                .header("X-Goog-Upload-Header-Content-Type", "video/mp4")
+                .post(meta.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val uploadUrl = executeWithRetry(startReq) { resp ->
+                resp.header("x-goog-upload-url")
+                    ?: throw IOException("Gemini upload URL မရပါ (HTTP ${resp.code})")
+            }
+
+            // 2) Upload bytes, streamed
+            val body = object : RequestBody() {
+                override fun contentType() = "video/mp4".toMediaType()
+                override fun contentLength() = file.length()
+                override fun writeTo(sink: BufferedSink) {
+                    file.source().use { sink.writeAll(it) }
+                }
+            }
+            val upReq = Request.Builder()
+                .url(uploadUrl)
+                .header("X-Goog-Upload-Offset", "0")
+                .header("X-Goog-Upload-Command", "upload, finalize")
+                .post(body)
+                .build()
+            val json = executeWithRetry(upReq) { resp ->
+                val text = resp.body?.string() ?: ""
+                if (!resp.isSuccessful) throw HttpError(resp.code, text)
+                JSONObject(text).getJSONObject("file")
+            }
+            val uploaded = Uploaded(json.getString("name"), json.getString("uri"))
+
+            // 3) Wait until ACTIVE
+            var waited = 0
+            while (true) {
+                coroutineContext.ensureActive()
+                val state = fileState(uploaded.name)
+                if (state == "ACTIVE") break
+                if (state == "FAILED") throw IOException("Gemini ဘက်မှာ video processing ကျရှုံးပါတယ်")
+                if (waited > 300) throw IOException("Gemini processing ကြာလွန်းပါတယ် (5 မိနစ်ကျော်)")
+                delay(3000); waited += 3
+            }
+            uploaded
+        }
+
+    private suspend fun fileState(name: String): String {
+        val req = Request.Builder().url("$base/v1beta/$name")
+            .header("x-goog-api-key", apiKey).get().build()
+        return executeWithRetry(req) { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) throw HttpError(resp.code, text)
+            JSONObject(text).optString("state", "PROCESSING")
+        }
+    }
+
+    suspend fun generateFromVideo(uploaded: Uploaded, prompt: String): String =
+        withContext(Dispatchers.IO) {
+            val parts = JSONArray()
+                .put(JSONObject().put("file_data", JSONObject()
+                    .put("mime_type", "video/mp4").put("file_uri", uploaded.uri)))
+                .put(JSONObject().put("text", prompt))
+            val payload = JSONObject()
+                .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                .put("generationConfig", JSONObject()
+                    .put("temperature", 0.7)
+                    .put("maxOutputTokens", 8192))
+            val req = Request.Builder()
+                .url("$base/v1beta/models/$model:generateContent")
+                .header("x-goog-api-key", apiKey)
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            executeWithRetry(req) { resp ->
+                val text = resp.body?.string() ?: ""
+                if (!resp.isSuccessful) throw HttpError(resp.code, text)
+                val root = JSONObject(text)
+                val candidates = root.optJSONArray("candidates")
+                    ?: throw IOException("Gemini အဖြေမပါပါ: ${text.take(300)}")
+                if (candidates.length() == 0) throw IOException("Gemini အဖြေအလွတ်ပါ")
+                val outParts = candidates.getJSONObject(0)
+                    .optJSONObject("content")?.optJSONArray("parts")
+                    ?: throw IOException("Gemini အဖြေပုံစံ မမှန်ပါ")
+                buildString {
+                    for (i in 0 until outParts.length()) {
+                        append(outParts.getJSONObject(i).optString("text"))
+                    }
+                }.trim().ifBlank { throw IOException("Gemini script အလွတ်ပြန်လာပါတယ်") }
+            }
+        }
+
+    suspend fun deleteFile(name: String) {
+        runCatching {
+            withContext(Dispatchers.IO) {
+                val req = Request.Builder().url("$base/v1beta/$name")
+                    .header("x-goog-api-key", apiKey).delete().build()
+                http.newCall(req).execute().close()
+            }
+        }
+    }
+
+    class HttpError(val code: Int, body: String) :
+        IOException("HTTP $code: ${body.take(400)}")
+
+    /** Retries 429 (quota) and 5xx with growing waits; other errors fail fast. */
+    private suspend fun <T> executeWithRetry(
+        request: Request,
+        block: (okhttp3.Response) -> T,
+    ): T {
+        var attempt = 0
+        while (true) {
+            coroutineContext.ensureActive()
+            try {
+                return http.newCall(request).execute().use(block)
+            } catch (e: HttpError) {
+                attempt++
+                val retryable = e.code == 429 || e.code in 500..599
+                if (!retryable || attempt > 4) throw friendly(e)
+                val waitSec = when (attempt) { 1 -> 20; 2 -> 45; 3 -> 90; else -> 150 }
+                PipelineState.log(
+                    if (e.code == 429) "Gemini limit ထိနေပါတယ် — ${waitSec}s စောင့်ပြီး ပြန်ကြိုးစားမယ် ($attempt/4)"
+                    else "Gemini server error ${e.code} — ${waitSec}s စောင့်မယ် ($attempt/4)"
+                )
+                delay(waitSec * 1000L)
+            } catch (e: IOException) {
+                attempt++
+                if (attempt > 3) throw e
+                PipelineState.log("Network ပြတ်သွားပါတယ် — 10s စောင့်ပြီး ပြန်ကြိုးစားမယ် ($attempt/3)")
+                delay(10_000)
+            }
+        }
+    }
+
+    private fun friendly(e: HttpError): IOException = when (e.code) {
+        400 -> IOException("Gemini request မှားနေပါတယ် (model နာမည် စစ်ပါ: $model)\n${e.message}")
+        401, 403 -> IOException("Gemini API key မမှန်ပါ / ခွင့်ပြုချက်မရှိပါ\n${e.message}")
+        404 -> IOException("Model '$model' မတွေ့ပါ — model နာမည် ပြင်ထည့်ပါ\n${e.message}")
+        429 -> IOException("Gemini quota ကုန်သွားပါပြီ — ခဏနေမှ ပြန်လုပ်ပါ၊ ပြီးထားတဲ့ clip တွေကို resume နဲ့ ကျော်သွားပါမယ်")
+        else -> e
+    }
+}
+
+/**
+ * Prompt for one clip. The key part for picture/voice sync: Gemini must split
+ * the clip into scene-sized segments with timestamps, and size each segment's
+ * script to that scene's duration, so narration describes what is on screen
+ * at that moment.
+ */
+fun recapPrompt(
+    partIndex: Int,
+    partCount: Int,
+    startMs: Long,
+    endMs: Long,
+    previousSummary: String,
+): String {
+    val clipSeconds = ((endMs - startMs) / 1000).toInt()
+    val continuity = if (previousSummary.isBlank())
+        "ဒါက ဇာတ်လမ်းရဲ့ အစပိုင်းပါ။ ဇာတ်လမ်းအစကနေ စပြောပါ။"
+    else
+        "အရင်အပိုင်းအကျဉ်းချုပ်နဲ့ ဇာတ်ကောင်နာမည်များ:\n$previousSummary\nအဲဒီနာမည်တွေအတိုင်း ဆက်သုံးပြီး ဇာတ်လမ်း ဆက်ပြောပါ။ အရင်အပိုင်းကို ပြန်မပြောပါနဲ့။"
+    return """
+မင်းက မြန်မာ movie recap narrator ပါ။ ဒီ video clip က ${fmtDuration(startMs)} - ${fmtDuration(endMs)} (အပိုင်း ${partIndex + 1}/$partCount၊ စုစုပေါင်း $clipSeconds စက္ကန့်) ပါ။
+
+$continuity
+
+အရေးကြီးဆုံး — ရုပ်နဲ့အသံ ကိုက်ဖို့:
+- Clip ကို မြင်ကွင်းအလိုက် အပိုင်းငယ်တွေ ခွဲပါ။ တစ်ပိုင်းကို ၁၅-၄၅ စက္ကန့် ထားပါ
+- အပိုင်းငယ်တိုင်းမှာ အဲဒီအချိန်မှာ မျက်နှာပြင်ပေါ် တကယ်ဖြစ်နေတာကိုပဲ ပြောပါ။ နောက်မြင်ကွင်းက အဖြစ်ကို ကြိုမပြောပါနဲ့၊ အရင်မြင်ကွင်းကို နောက်ကျမှ မပြောပါနဲ့
+- Script အရှည်ကို မြင်ကွင်းအရှည်နဲ့ ကိုက်အောင် ရေးပါ: ၁ စက္ကန့်ကို စာလုံး ၈-၉ လုံးနှုန်း (ဥပမာ ၃၀ စက္ကန့် မြင်ကွင်း = စာလုံး ၂၄၀-၂၇၀ လုံး)
+- အပိုင်းငယ်တွေ အချိန်အဆက်မပြတ် ဖြစ်ရမယ်: ပထမအပိုင်း start=0၊ နောက်ဆုံးအပိုင်း end=$clipSeconds၊ ကြားမှာ ကွက်လပ်မရှိစေနဲ့
+
+ရေးနည်း:
+- တတိယပုဂ္ဂိုလ် ဇာတ်ကြောင်းပြောပုံစံ၊ စာပေဆန်တဲ့ အတိတ်ကာလ (…ခဲ့ပါတယ်)
+- စကားပြောတွေကို သွယ်ဝိုက်ပြီး ပြောပါ (…လို့ ပြောခဲ့ပါတယ်)
+- အပိုင်းငယ်တွေ ဆက်ဖတ်ရင် ဇာတ်လမ်းတစ်ပုဒ်လို ချောမွေ့ရမယ် (အဲဒီအချိန်မှာပဲ / ဒါပေမဲ့ စသည် သုံးပါ)
+- Clip ထဲမှာ တကယ်ဖြစ်တာပဲ ရေးပါ၊ မထွင်ပါနဲ့
+- "clip" "video" "စာတန်း" "camera" မသုံးပါနဲ့
+
+အဖြေပုံစံ — ဒီ JSON array အတိုင်းပဲ ပြန်ပါ၊ တခြားစာ မထည့်ပါနဲ့:
+[{"start":0,"end":32,"script":"..."},{"start":32,"end":65,"script":"..."}]
+start/end က clip အစကနေ စက္ကန့်နဲ့ ရေတွက်ထားတာ ဖြစ်ရမယ်။
+
+JSON ပြီးရင် နောက်ဆုံးမှာ ဒီအတိုင်း ခွဲရေးပါ:
+===SUMMARY===
+နောက်အပိုင်းဆက်ဖို့ အကျဉ်းချုပ် ၃-၅ ကြောင်း + ဇာတ်ကောင်နာမည်စာရင်း
+""".trimIndent()
+}
