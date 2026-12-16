@@ -151,13 +151,13 @@ class PipelineService : Service() {
         PipelineState.log("Video: ${p.info.summary().replace("\n", " • ")}")
         PipelineState.log("Clip ${p.clips.size} ပိုင်း (${Settings.clipMinutes(this)} မိနစ်စီ)")
 
-        // ----- Phase 1: upload + read every clip (3 at a time for speed) -----
+        // ----- Phase 1: upload + read every clip, one at a time -----
         PipelineState.log(if (mode == 1) "Script ပုံစံ: Original အတိအကျ (စကားပြော ဘာသာပြန်)"
                           else "Script ပုံစံ: Recap (တစ်ကားလုံး ကြည့်ပြီး ဇာတ်ကြောင်းပြော)")
-        PipelineState.log("အဆင့် ၁: clip အားလုံး Gemini တင်ပြီး ဖတ်မယ် (၃ ပိုင်း တစ်ပြိုင်နက်)")
+        PipelineState.log("အဆင့် ၁: clip အားလုံး Gemini တင်ပြီး ဖတ်မယ် (တစ်ပိုင်းချင်းစီ)")
         val done1 = java.util.concurrent.atomic.AtomicInteger(0)
         val analyses: List<ClipAnalysis> = coroutineScope {
-            val gate = Semaphore(3)
+            val gate = Semaphore(1) // one clip at a time, in order
             p.clips.mapIndexed { i, (startMs, endMs) ->
                 async {
                     val savedAnalysis = if (resume) AnalysisStore.load(p.store, i) else null
@@ -204,16 +204,16 @@ class PipelineService : Service() {
             }.awaitAll()
         }
 
-        // ----- Phase 2: whole story known — write script (3 at a time) -----
+        // ----- Phase 2: whole story known — write script, one clip at a time -----
         val outline = analyses.mapIndexed { i, a ->
             val (s, e) = p.clips[i]
             "အပိုင်း ${i + 1} (${fmtDuration(s)}-${fmtDuration(e)}): ${a.summary.ifBlank { a.scenes.joinToString(" ") { it.script }.take(300) }}"
         }.joinToString("\n")
-        PipelineState.log("အဆင့် ၂: ဇာတ်လမ်းတစ်ပုဒ်လုံး သိပြီးပြီ — script ရေးမယ် (၃ ပိုင်း တစ်ပြိုင်နက်)")
+        PipelineState.log("အဆင့် ၂: ဇာတ်လမ်းတစ်ပုဒ်လုံး သိပြီးပြီ — script ရေးမယ် (တစ်ပိုင်းချင်းစီ)")
 
         val done2 = java.util.concurrent.atomic.AtomicInteger(0)
         val allSegments: List<List<SyncSegment>> = coroutineScope {
-            val gate = Semaphore(3)
+            val gate = Semaphore(1) // one clip at a time, in order
             p.clips.mapIndexed { i, (startMs, endMs) ->
                 async {
                     val existing = if (resume) SyncStore.load(p.store, i) else null
