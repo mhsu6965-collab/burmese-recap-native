@@ -21,7 +21,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 
 /**
@@ -128,107 +133,116 @@ class PipelineService : Service() {
         val p = prepare(videoUri)
         val gemini = GeminiClient(apiKey, Settings.model(this))
         val mode = Settings.scriptMode(this)
-        // Switching script mode invalidates saved analysis/script for this video.
-        val modeFile = java.io.File(p.store.dir, "script_mode.txt")
-        val savedMode = modeFile.takeIf { it.exists() }?.readText()?.trim()?.toIntOrNull()
-        val resume = Settings.resume(this) && (savedMode == null || savedMode == mode)
-        if (!resume && savedMode != null && savedMode != mode)
-            PipelineState.log("Script ပုံစံ ပြောင်းထားလို့ အရင်မှတ်ထားတာတွေ မသုံးဘဲ အသစ်လုပ်မယ်")
-        modeFile.writeText(mode.toString())
+        val clipMin = Settings.clipMinutes(this)
+        // Saved pieces are indexed by clip number: reusing them after the
+        // clip length or script mode changes would mismatch picture/voice.
+        val savedConfig = p.store.readClipConfig()
+        val configMatches = savedConfig != null &&
+            savedConfig.first == clipMin && savedConfig.second == mode
+        val resume = Settings.resume(this) && configMatches
+        if (!resume) {
+            if (savedConfig != null && !configMatches)
+                PipelineState.log("Clip အရှည် / Script ပုံစံ ပြောင်းထားလို့ အရင်မှတ်ထားတာတွေ ဖျက်ပြီး အသစ်လုပ်မယ် (ရုပ်/အသံ မလွဲအောင်)")
+            else if (savedConfig == null && p.store.hasClipData())
+                PipelineState.log("အရင် version က မှတ်ထားတာတွေ ဖျက်ပြီး အသစ်လုပ်မယ် (ရုပ်/အသံ မလွဲအောင်)")
+            p.store.clearClipData()
+        }
+        p.store.writeClipConfig(clipMin, mode)
         PipelineState.log("Video: ${p.info.summary().replace("\n", " • ")}")
         PipelineState.log("Clip ${p.clips.size} ပိုင်း (${Settings.clipMinutes(this)} မိနစ်စီ)")
 
-        // ----- Phase 1: upload + read every clip, collect scene notes -----
+        // ----- Phase 1: upload + read every clip (3 at a time for speed) -----
         PipelineState.log(if (mode == 1) "Script ပုံစံ: Original အတိအကျ (စကားပြော ဘာသာပြန်)"
                           else "Script ပုံစံ: Recap (တစ်ကားလုံး ကြည့်ပြီး ဇာတ်ကြောင်းပြော)")
-        PipelineState.log("အဆင့် ၁: clip အားလုံး Gemini တင်ပြီး ဖတ်မယ် (script မရေးသေးပါ)")
-        val analyses = mutableListOf<ClipAnalysis>()
-        p.clips.forEachIndexed { i, (startMs, endMs) ->
-            val baseProgress = i * 50 / p.clips.size
-            val savedAnalysis = if (resume) AnalysisStore.load(p.store, i) else null
-            val savedSegments = if (resume) SyncStore.load(p.store, i) else null
-            when {
-                savedAnalysis != null -> {
-                    PipelineState.log("အပိုင်း ${i + 1}/${p.clips.size}: ဖတ်ပြီးသား — ကျော်သွားတယ်")
-                    analyses.add(savedAnalysis)
-                }
-                savedSegments != null -> {
-                    // Script already exists from an earlier run; reuse it as notes.
-                    val summary = p.store.summaryFile(i).takeIf { it.exists() }?.readText() ?: ""
-                    analyses.add(ClipAnalysis(summary, savedSegments))
-                }
-                else -> {
+        PipelineState.log("အဆင့် ၁: clip အားလုံး Gemini တင်ပြီး ဖတ်မယ် (၃ ပိုင်း တစ်ပြိုင်နက်)")
+        val done1 = java.util.concurrent.atomic.AtomicInteger(0)
+        val analyses: List<ClipAnalysis> = coroutineScope {
+            val gate = Semaphore(3)
+            p.clips.mapIndexed { i, (startMs, endMs) ->
+                async {
+                    val savedAnalysis = if (resume) AnalysisStore.load(p.store, i) else null
+                    val savedSegments = if (resume) SyncStore.load(p.store, i) else null
+                    val result = when {
+                        savedAnalysis != null -> {
+                            PipelineState.log("အပိုင်း ${i + 1}/${p.clips.size}: ဖတ်ပြီးသား — ကျော်သွားတယ်")
+                            savedAnalysis
+                        }
+                        savedSegments != null -> {
+                            val summary = p.store.summaryFile(i).takeIf { it.exists() }?.readText() ?: ""
+                            ClipAnalysis(summary, savedSegments)
+                        }
+                        else -> gate.withPermit {
+                            val clipFile = p.store.clipFile(i)
+                            VideoEngine.makeGeminiClip(this@PipelineService, videoUri, startMs, endMs,
+                                p.info.shortSide, clipFile) { }
+                            PipelineState.log("အပိုင်း ${i + 1}: clip ${fmtSize(clipFile.length())} — Gemini တင်နေတယ်")
+                            var uploaded: GeminiClient.Uploaded? = null
+                            try {
+                                uploaded = gemini.uploadVideo(clipFile, "recap_clip_${i + 1}.mp4")
+                                val reply = gemini.generateFromVideo(
+                                    uploaded, analysisPrompt(i, p.clips.size, startMs, endMs, mode))
+                                val (scenes, summary) = parseGeminiSegments(reply, i, startMs, endMs)
+                                if (scenes.isEmpty())
+                                    throw IllegalStateException("အပိုင်း ${i + 1} ဖတ်တာ အလွတ် ပြန်လာပါတယ်")
+                                val analysis = ClipAnalysis(summary, scenes)
+                                AnalysisStore.save(p.store, i, analysis)
+                                p.store.summaryFile(i).writeText(summary)
+                                PipelineState.log("အပိုင်း ${i + 1}: မြင်ကွင်း ${scenes.size} ခု မှတ်ပြီးပြီ")
+                                analysis
+                            } finally {
+                                clipFile.delete()
+                                uploaded?.let { gemini.deleteFile(it.name) }
+                            }
+                        }
+                    }
+                    val finished = done1.incrementAndGet()
                     PipelineState.setStatus(
-                        "အဆင့် ၁ — အပိုင်း ${i + 1}/${p.clips.size}: clip အသေးလေး လုပ်နေတယ် (360p)",
-                        baseProgress)
-                    val clipFile = p.store.clipFile(i)
-                    VideoEngine.makeGeminiClip(this, videoUri, startMs, endMs, p.info.shortSide, clipFile) { pct ->
-                        PipelineState.setStatus(
-                            "အဆင့် ၁ — အပိုင်း ${i + 1}/${p.clips.size}: clip လုပ်နေတယ် $pct%",
-                            baseProgress + pct * 50 / p.clips.size / 3)
-                    }
-                    PipelineState.log("အပိုင်း ${i + 1}: clip ${fmtSize(clipFile.length())} — Gemini တင်နေတယ်")
-                    var uploaded: GeminiClient.Uploaded? = null
-                    try {
-                        PipelineState.setStatus(
-                            "အဆင့် ၁ — အပိုင်း ${i + 1}/${p.clips.size}: Gemini upload + ဖတ်နေတယ်",
-                            baseProgress + 25 / p.clips.size)
-                        uploaded = gemini.uploadVideo(clipFile, "recap_clip_${i + 1}.mp4")
-                        val reply = gemini.generateFromVideo(
-                            uploaded, analysisPrompt(i, p.clips.size, startMs, endMs, mode))
-                        val (scenes, summary) = parseGeminiSegments(reply, i, startMs, endMs)
-                        if (scenes.isEmpty()) throw IllegalStateException("အပိုင်း ${i + 1} ဖတ်တာ အလွတ် ပြန်လာပါတယ်")
-                        val analysis = ClipAnalysis(summary, scenes)
-                        AnalysisStore.save(p.store, i, analysis)
-                        p.store.summaryFile(i).writeText(summary)
-                        analyses.add(analysis)
-                        PipelineState.log("အပိုင်း ${i + 1}: မြင်ကွင်း ${scenes.size} ခု မှတ်ပြီးပြီ")
-                    } finally {
-                        clipFile.delete()
-                        uploaded?.let { gemini.deleteFile(it.name) }
-                    }
-                    if (i < p.clips.lastIndex) delay(3000)
+                        "အဆင့် ၁: $finished/${p.clips.size} ပိုင်း ဖတ်ပြီးပြီ",
+                        finished * 50 / p.clips.size)
+                    result
                 }
-            }
-            PipelineState.setStatus("အဆင့် ၁ — အပိုင်း ${i + 1}/${p.clips.size} ပြီးပြီ",
-                (i + 1) * 50 / p.clips.size)
+            }.awaitAll()
         }
 
-        // ----- Phase 2: whole story known — now write the script -----
+        // ----- Phase 2: whole story known — write script (3 at a time) -----
         val outline = analyses.mapIndexed { i, a ->
             val (s, e) = p.clips[i]
             "အပိုင်း ${i + 1} (${fmtDuration(s)}-${fmtDuration(e)}): ${a.summary.ifBlank { a.scenes.joinToString(" ") { it.script }.take(300) }}"
         }.joinToString("\n")
-        PipelineState.log("အဆင့် ၂: ဇာတ်လမ်းတစ်ပုဒ်လုံး သိပြီးပြီ — script ရေးမယ်")
+        PipelineState.log("အဆင့် ၂: ဇာတ်လမ်းတစ်ပုဒ်လုံး သိပြီးပြီ — script ရေးမယ် (၃ ပိုင်း တစ်ပြိုင်နက်)")
 
-        var previousTail = ""
-        val allSegments = mutableListOf<List<SyncSegment>>()
-        p.clips.forEachIndexed { i, (startMs, endMs) ->
-            val baseProgress = 50 + i * 50 / p.clips.size
-            val existing = if (resume) SyncStore.load(p.store, i) else null
-            if (existing != null) {
-                PipelineState.log("အပိုင်း ${i + 1}/${p.clips.size}: script ရှိပြီးသား — ကျော်သွားတယ်")
-                previousTail = existing.lastOrNull()?.script?.takeLast(300) ?: previousTail
-                allSegments.add(existing)
-                return@forEachIndexed
-            }
-            PipelineState.setStatus("အဆင့် ၂ — အပိုင်း ${i + 1}/${p.clips.size}: script ရေးနေတယ်", baseProgress)
-            val scenesText = analyses[i].scenes.joinToString("\n") { s ->
-                "[${(s.startMs - startMs) / 1000}-${(s.endMs - startMs) / 1000}s] ${s.script}"
-            }
-            val reply = gemini.generateText(
-                scriptPrompt(i, p.clips.size, outline, scenesText, previousTail, mode))
-            val (segments, _) = parseGeminiSegments(reply, i, startMs, endMs)
-            if (segments.isEmpty()) throw IllegalStateException("အပိုင်း ${i + 1} script အလွတ် ပြန်လာပါတယ်")
-            SyncStore.save(p.store, i, segments)
-            previousTail = segments.last().script.takeLast(300)
-            allSegments.add(segments)
-            PipelineState.log(
-                "အပိုင်း ${i + 1}: မြင်ကွင်း ${segments.size} ခု၊ script စာလုံး " +
-                "${segments.sumOf { it.script.length }} လုံး")
-            PipelineState.setStatus("အဆင့် ၂ — အပိုင်း ${i + 1}/${p.clips.size} ပြီးပြီ",
-                50 + (i + 1) * 50 / p.clips.size)
-            if (i < p.clips.lastIndex) delay(3000)
+        val done2 = java.util.concurrent.atomic.AtomicInteger(0)
+        val allSegments: List<List<SyncSegment>> = coroutineScope {
+            val gate = Semaphore(3)
+            p.clips.mapIndexed { i, (startMs, endMs) ->
+                async {
+                    val existing = if (resume) SyncStore.load(p.store, i) else null
+                    val result = if (existing != null) {
+                        PipelineState.log("အပိုင်း ${i + 1}/${p.clips.size}: script ရှိပြီးသား — ကျော်သွားတယ်")
+                        existing
+                    } else gate.withPermit {
+                        val scenesText = analyses[i].scenes.joinToString("\n") { s ->
+                            "[${(s.startMs - startMs) / 1000}-${(s.endMs - startMs) / 1000}s] ${s.script}"
+                        }
+                        val previousTail = if (i == 0) "" else analyses[i - 1].summary
+                        val reply = gemini.generateText(
+                            scriptPrompt(i, p.clips.size, outline, scenesText, previousTail, mode))
+                        val (segments, _) = parseGeminiSegments(reply, i, startMs, endMs)
+                        if (segments.isEmpty())
+                            throw IllegalStateException("အပိုင်း ${i + 1} script အလွတ် ပြန်လာပါတယ်")
+                        SyncStore.save(p.store, i, segments)
+                        PipelineState.log(
+                            "အပိုင်း ${i + 1}: မြင်ကွင်း ${segments.size} ခု၊ script စာလုံး " +
+                            "${segments.sumOf { it.script.length }} လုံး")
+                        segments
+                    }
+                    val finished = done2.incrementAndGet()
+                    PipelineState.setStatus(
+                        "အဆင့် ၂: $finished/${p.clips.size} ပိုင်း script ပြီးပြီ",
+                        50 + finished * 50 / p.clips.size)
+                    result
+                }
+            }.awaitAll()
         }
 
         p.store.combinedScript().writeText(SyncStore.editorText(allSegments))
@@ -250,14 +264,22 @@ class PipelineService : Service() {
 
         flat.forEachIndexed { idx, segment ->
             val audio = segment.audioFile(p.store)
+            // Reuse saved audio only if it was made from this exact script
+            // text + voice/speed/pitch — editing the script or changing the
+            // voice must not silently keep the old narration.
+            val fingerprint = audioFingerprint(segment.script, voice, rate, pitch)
+            val meta = java.io.File(p.store.dir,
+                "audio_%02d_%02d.txt".format(segment.clipIndex, segment.indexInClip))
             val pct = idx * 100 / flat.size
-            if (resume && audio.exists() && mediaDurationMs(audio) > 0) {
+            if (resume && audio.exists() && mediaDurationMs(audio) > 0 &&
+                meta.takeIf { it.exists() }?.readText()?.trim() == fingerprint) {
                 PipelineState.setStatus("အသံ ${idx + 1}/${flat.size}: ရှိပြီးသား ကျော်သွားတယ်", pct)
                 return@forEachIndexed
             }
             PipelineState.setStatus(
                 "အသံ ${idx + 1}/${flat.size} (အပိုင်း ${segment.clipIndex + 1}-${segment.indexInClip + 1})", pct)
             EdgeTts.synthesize(segment.script, voice, rate, pitch, audio)
+            meta.writeText(fingerprint)
             val audioMs = mediaDurationMs(audio)
             val ratio = segment.durationMs.toFloat() / audioMs.coerceAtLeast(1)
             PipelineState.log(
@@ -316,7 +338,18 @@ class PipelineService : Service() {
         PipelineState.log("Gallery > Movies/RecapApp ထဲမှာ ရှိပါတယ်")
     }
 
+    private fun audioFingerprint(script: String, voice: String, rate: Int, pitch: Int): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest("$voice|$rate|$pitch|$script".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+
     private fun loadAllSegments(p: Prepared): List<List<SyncSegment>> {
+        // Guard against rendering/TTS with a different clip length than the
+        // script was made with — indices would point at the wrong scenes.
+        val savedConfig = p.store.readClipConfig()
+        if (savedConfig == null || savedConfig.first != Settings.clipMinutes(this))
+            throw IllegalStateException(
+                "Clip အရှည် ပြောင်းထားပါတယ် — script ကို အရင် ပြန်ထုတ်ပါ (ရုပ်/အသံ မလွဲအောင်)")
         return p.clips.indices.map { i ->
             SyncStore.load(p.store, i)
                 ?: throw IllegalStateException("အပိုင်း ${i + 1} script မရှိသေးပါ — script အရင် ထုတ်ပါ")
