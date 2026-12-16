@@ -595,6 +595,11 @@ class MainActivity : Activity() {
         videoInfo?.let { ProjectStore(this, it) }
 
     private fun scanSegments(store: ProjectStore): List<List<SyncSegment>> {
+        // Don't show/edit a script made with a different clip length —
+        // its scene times would not match the current setting.
+        val savedConfig = store.readClipConfig()
+        if (savedConfig == null || savedConfig.first != Settings.clipMinutes(this))
+            return emptyList()
         val files = store.dir.listFiles { f -> f.name.matches(Regex("""segments_\d+\.json""")) }
             ?.sortedBy { it.name } ?: return emptyList()
         return files.mapNotNull { f ->
