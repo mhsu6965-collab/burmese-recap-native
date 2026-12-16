@@ -123,6 +123,38 @@ class ProjectStore(context: Context, info: VideoInfo) {
     fun clipFile(i: Int) = File(dir, "gemini_clip_%02d.mp4".format(i))
     fun combinedScript() = File(dir, "script_full.txt")
 
+    /**
+     * Which clip length + script mode the saved analysis/segments/audio in
+     * this folder belong to. Saved pieces are indexed by clip number, so
+     * reusing them after the clip length changes would silently mismatch
+     * picture and voice. Returns (clipMinutes, scriptMode) or null.
+     */
+    fun readClipConfig(): Pair<Int, Int>? {
+        val f = File(dir, "clip_config.txt")
+        if (!f.exists()) return null
+        val parts = f.readText().trim().split("|")
+        val clipMin = parts.getOrNull(0)?.toIntOrNull() ?: return null
+        val mode = parts.getOrNull(1)?.toIntOrNull() ?: return null
+        return clipMin to mode
+    }
+
+    fun writeClipConfig(clipMinutes: Int, scriptMode: Int) {
+        File(dir, "clip_config.txt").writeText("$clipMinutes|$scriptMode")
+    }
+
+    private val clipDataPattern = Regex(
+        """(analysis|segments|summary)_\d+\.(json|txt)|audio_\d+_\d+\.(mp3|txt)|script_full\.txt|script_mode\.txt""")
+
+    fun hasClipData(): Boolean =
+        dir.listFiles()?.any { it.name.matches(clipDataPattern) } == true
+
+    /** Delete saved analysis/script/audio so a fresh run cannot reuse stale pieces. */
+    fun clearClipData() {
+        dir.listFiles()?.forEach { f ->
+            if (f.name.matches(clipDataPattern)) f.delete()
+        }
+    }
+
     companion object {
         const val MARKER_PREFIX = "[[အပိုင်း "
         fun combinedText(segments: List<String>): String =
