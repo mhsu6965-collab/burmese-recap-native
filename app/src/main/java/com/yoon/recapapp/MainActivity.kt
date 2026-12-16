@@ -53,6 +53,7 @@ class MainActivity : Activity() {
     private lateinit var apiKeyInput: EditText
     private lateinit var modelInput: EditText
     private lateinit var clipSpinner: Spinner
+    private lateinit var scriptModeSpinner: Spinner
     private lateinit var resSpinner: Spinner
     private lateinit var voiceSpinner: Spinner
     private lateinit var speedSeek: SeekBar
@@ -266,7 +267,12 @@ class MainActivity : Activity() {
             syncOverlayFromControls(); updateOverlayLabels(); saveSettings()
         }, 10)
         card("၃။ ဆက်တင်")
-        add(label("Gemini API key (ဖုန်းထဲမှာပဲ သိမ်းတယ်)", 14f, bold = true), 12)
+        add(label("Script ပုံစံ", 14f, bold = true), 12)
+        scriptModeSpinner = spinner(listOf(
+            "Recap — တစ်ကားလုံး ကြည့်ပြီး ဇာတ်ကြောင်းပြော",
+            "Original အတိအကျ — စကားပြော ဘာသာပြန် (dubbing)"))
+        add(scriptModeSpinner, 6)
+        add(label("Gemini API key (ဖုန်းထဲမှာပဲ သိမ်းတယ်)", 14f, bold = true), 14)
         apiKeyInput = EditText(this).apply {
             hint = "AIza…"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -402,6 +408,7 @@ class MainActivity : Activity() {
         apiKeyInput.setText(Settings.apiKey(this))
         modelInput.setText(Settings.model(this))
         clipSpinner.setSelection(clipOptions.indexOf(Settings.clipMinutes(this)).coerceAtLeast(0))
+        scriptModeSpinner.setSelection(Settings.scriptMode(this).coerceIn(0, 1))
         resSpinner.setSelection(resOptions.indexOf(Settings.resolution(this)).coerceAtLeast(0))
         voiceSpinner.setSelection(
             voiceOptions.indexOfFirst { it.second == Settings.voice(this) }.coerceAtLeast(0))
@@ -439,6 +446,7 @@ class MainActivity : Activity() {
             resume = resumeCheck.isChecked,
             videoUri = videoUri?.toString(),
         )
+        Settings.saveScriptMode(this, scriptModeSpinner.selectedItemPosition)
         Settings.saveOverlay(
             this,
             blurOn = blurCheck.isChecked,
