@@ -1,0 +1,167 @@
+package com.yoon.recapapp
+
+import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
+
+/** Shared live state between PipelineService (background) and MainActivity (UI). */
+object PipelineState {
+    @Volatile var running: Boolean = false
+    @Volatile var status: String = "အဆင်သင့်"
+    @Volatile var progress: Int = 0 // 0..100, -1 = indeterminate
+    @Volatile var outputPath: String? = null
+    @Volatile var outputUri: String? = null
+    @Volatile var scriptDirty: Boolean = false
+
+    private val logs = ArrayDeque<String>()
+    private val listeners = mutableSetOf<() -> Unit>()
+
+    fun addListener(l: () -> Unit) { synchronized(listeners) { listeners.add(l) } }
+    fun removeListener(l: () -> Unit) { synchronized(listeners) { listeners.remove(l) } }
+
+    private fun notifyAllListeners() {
+        val copy = synchronized(listeners) { listeners.toList() }
+        copy.forEach { runCatching { it() } }
+    }
+
+    fun setStatus(s: String, p: Int = progress) {
+        status = s; progress = p; notifyAllListeners()
+    }
+
+    fun log(msg: String) {
+        synchronized(logs) {
+            logs.addLast(msg)
+            while (logs.size > 300) logs.removeFirst()
+        }
+        notifyAllListeners()
+    }
+
+    fun logText(): String = synchronized(logs) { logs.joinToString("\n") }
+    fun clearLog() { synchronized(logs) { logs.clear() }; notifyAllListeners() }
+}
+
+data class VideoInfo(
+    val uri: Uri,
+    val name: String,
+    val sizeBytes: Long,
+    val durationMs: Long,
+    val width: Int,
+    val height: Int,
+) {
+    val shortSide: Int get() = minOf(width, height).takeIf { it > 0 } ?: 720
+    fun summary(): String =
+        "$name\n${fmtDuration(durationMs)} • ${width}x$height • ${fmtSize(sizeBytes)}"
+}
+
+fun fmtDuration(ms: Long): String {
+    val s = ms / 1000
+    return String.format(Locale.US, "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+fun fmtSize(bytes: Long): String = when {
+    bytes <= 0 -> "?"
+    bytes < 1024 * 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / 1048576.0)
+    else -> String.format(Locale.US, "%.2f GB", bytes / 1073741824.0)
+}
+
+fun probeVideo(context: Context, uri: Uri): VideoInfo {
+    var name = "video.mp4"
+    var size = 0L
+    context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+        if (c.moveToFirst()) {
+            val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val si = c.getColumnIndex(OpenableColumns.SIZE)
+            if (ni >= 0) c.getString(ni)?.let { name = it }
+            if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+        }
+    }
+    var duration = 0L; var w = 0; var h = 0
+    val r = MediaMetadataRetriever()
+    try {
+        r.setDataSource(context, uri)
+        duration = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+        h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+        val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        if (rot == 90 || rot == 270) { val t = w; w = h; h = t }
+    } finally { runCatching { r.release() } }
+    return VideoInfo(uri, name, size, duration, w, h)
+}
+
+fun mediaDurationMs(file: File): Long {
+    val r = MediaMetadataRetriever()
+    return try {
+        r.setDataSource(file.absolutePath)
+        r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+    } catch (e: Exception) { 0L } finally { runCatching { r.release() } }
+}
+
+/**
+ * One project folder per source video, so finished clips/scripts/audio are
+ * reused on resume instead of calling Gemini / Edge TTS again.
+ * Android/data/com.yoon.recapapp/files/projects/<hash>/
+ */
+class ProjectStore(context: Context, info: VideoInfo) {
+    val dir: File
+    init {
+        val key = "${info.name}|${info.sizeBytes}|${info.durationMs}"
+        val hash = MessageDigest.getInstance("SHA-256")
+            .digest(key.toByteArray()).joinToString("") { "%02x".format(it) }.take(16)
+        val base = context.getExternalFilesDir(null) ?: context.filesDir
+        dir = File(base, "projects/$hash").apply { mkdirs() }
+        File(dir, "source.txt").writeText("${info.name}\n${info.durationMs}\n")
+    }
+
+    fun scriptFile(i: Int) = File(dir, "script_%02d.txt".format(i))
+    fun summaryFile(i: Int) = File(dir, "summary_%02d.txt".format(i))
+    fun audioFile(i: Int) = File(dir, "audio_%02d.mp3".format(i))
+    fun clipFile(i: Int) = File(dir, "gemini_clip_%02d.mp4".format(i))
+    fun combinedScript() = File(dir, "script_full.txt")
+
+    companion object {
+        const val MARKER_PREFIX = "[[အပိုင်း "
+        fun combinedText(segments: List<String>): String =
+            segments.mapIndexed { i, s -> "$MARKER_PREFIX${i + 1}]]\n${s.trim()}" }
+                .joinToString("\n\n")
+
+        /** Split the edited combined script back into per-clip segments. */
+        fun splitCombined(text: String, expected: Int): List<String>? {
+            val regex = Regex("""(?m)^\[\[အပိုင်း\s*\d+\]\]\s*$""")
+            if (!regex.containsMatchIn(text)) return null
+            val parts = text.split(regex).map { it.trim() }.filter { it.isNotEmpty() }
+            return if (parts.size == expected) parts else null
+        }
+    }
+}
+
+object Settings {
+    private const val PREF = "recap_settings"
+    fun prefs(c: Context) = c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+
+    fun apiKey(c: Context) = prefs(c).getString("gemini_key", "") ?: ""
+    fun model(c: Context) = prefs(c).getString("model", "gemini-2.5-flash") ?: "gemini-2.5-flash"
+    fun clipMinutes(c: Context) = prefs(c).getInt("clip_min", 5)
+    fun resolution(c: Context) = prefs(c).getInt("resolution", 720)
+    fun voice(c: Context) = prefs(c).getString("voice", "my-MM-ThihaNeural") ?: "my-MM-ThihaNeural"
+    fun rate(c: Context) = prefs(c).getInt("rate", 0)       // percent -50..+50
+    fun pitch(c: Context) = prefs(c).getInt("pitch", 0)     // Hz -50..+50
+    fun resume(c: Context) = prefs(c).getBoolean("resume", true)
+    fun lastVideoUri(c: Context) = prefs(c).getString("last_video", null)
+
+    fun save(c: Context, key: String, model: String, clipMin: Int, res: Int,
+             voice: String, rate: Int, pitch: Int, resume: Boolean, videoUri: String?) {
+        prefs(c).edit()
+            .putString("gemini_key", key.trim())
+            .putString("model", model.trim().ifBlank { "gemini-2.5-flash" })
+            .putInt("clip_min", clipMin).putInt("resolution", res)
+            .putString("voice", voice).putInt("rate", rate).putInt("pitch", pitch)
+            .putBoolean("resume", resume)
+            .putString("last_video", videoUri)
+            .apply()
+    }
+}
