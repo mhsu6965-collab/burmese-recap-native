@@ -114,13 +114,20 @@ fun parseGeminiSegments(
         sorted.forEachIndexed { i, (sSec, eSec, script) ->
             val rawStart = clipStartMs + (sSec * 1000).toLong()
             val rawEnd = clipStartMs + (eSec * 1000).toLong()
-            val start = if (i == 0) clipStartMs else maxOf(cursorMs, minOf(rawStart, clipEndMs - 500))
-            val end = if (i == sorted.lastIndex) clipEndMs
-                      else rawEnd.coerceIn(start + 500, clipEndMs - 500)
+            if (cursorMs >= clipEndMs - 250) return@forEachIndexed
+            if (i > 0 && rawStart >= clipEndMs - 250) return@forEachIndexed
+            val start = if (i == 0) clipStartMs
+                        else maxOf(cursorMs, minOf(rawStart, clipEndMs - 500))
+            val desiredEnd = if (i == sorted.lastIndex) clipEndMs else rawEnd
+            val end = minOf(clipEndMs, maxOf(start + 250, desiredEnd))
             if (end > start) {
                 out.add(SyncSegment(clipIndex, out.size, start, end, script))
                 cursorMs = end
             }
+        }
+        // Stretch the last piece to the clip end so no picture is missing.
+        if (out.isNotEmpty() && out.last().endMs < clipEndMs) {
+            out[out.lastIndex] = out.last().copy(endMs = clipEndMs)
         }
         if (out.isEmpty()) fallbackSegments(body, clipIndex, clipStartMs, clipEndMs) else out
     } else {
