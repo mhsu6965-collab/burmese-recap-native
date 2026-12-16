@@ -40,7 +40,7 @@ class PreviewOverlayView(context: Context) : View(context) {
     }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(255, 193, 7)
-        textSize = 30f
+        textSize = 26f
         isFakeBoldText = true
     }
 
@@ -72,8 +72,8 @@ class PreviewOverlayView(context: Context) : View(context) {
             canvas.drawText("BLUR ↕ ဆွဲရွှေ့", rect.left + 14f, top + 36f, labelPaint)
         }
         if (subtitleEnabled) {
-            val sample = "မြန်မာစာတန်းထိုး ဒီနေရာမှာ ပေါ်မယ် ↕"
-            val textSizePx = rect.height() * subtitleSize / 540f * 2.2f
+            val sample = "မြန်မာစာတန်းထိုး ဒီနေရာမှာ ပေါ်မယ်"
+            val textSizePx = rect.height() * subtitleSize / 540f
             val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
                 textSize = textSizePx
