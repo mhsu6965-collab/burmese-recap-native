@@ -156,6 +156,10 @@ object Settings {
     fun rate(c: Context) = prefs(c).getInt("rate", 0)       // percent -50..+50
     fun pitch(c: Context) = prefs(c).getInt("pitch", 0)     // Hz -50..+50
     fun resume(c: Context) = prefs(c).getBoolean("resume", true)
+    /** 0 = recap (watch whole film, narrate), 1 = original-exact dialogue translation. */
+    fun scriptMode(c: Context) = prefs(c).getInt("script_mode", 0)
+    fun saveScriptMode(c: Context, mode: Int) =
+        prefs(c).edit().putInt("script_mode", mode).apply()
 
     // Blur band + subtitle placement (fractions of frame height, from preview)
     fun blurEnabled(c: Context) = prefs(c).getBoolean("blur_on", true)
