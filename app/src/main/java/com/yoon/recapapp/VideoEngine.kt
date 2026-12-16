@@ -93,6 +93,7 @@ object VideoEngine {
         resolution: Int,          // 720 or 1080 (short side)
         sourceShortSide: Int,
         outFile: File,
+        overlay: OverlayOptions = OverlayOptions(),
         onProgress: (Int) -> Unit,
     ): Int {
         require(pieces.isNotEmpty()) { "Render လုပ်ဖို့ အပိုင်းမရှိပါ" }
@@ -124,10 +125,24 @@ object VideoEngine {
         val audioItems = pieces.map { piece ->
             EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(piece.audioFile))).build()
         }
-        val composition = Composition.Builder(
+        // Composition-level effects run on the output timeline:
+        // blur band first (covers original subtitles), then Burmese subtitles on top.
+        val compositionEffects = mutableListOf<androidx.media3.common.Effect>()
+        if (overlay.blurEnabled) {
+            compositionEffects.add(RegionBlurEffect(overlay.blurTop, overlay.blurHeight))
+        }
+        if (overlay.subtitleEnabled && overlay.cues.isNotEmpty()) {
+            compositionEffects.add(androidx.media3.effect.OverlayEffect(
+                listOf(SubtitleOverlay(overlay.cues, overlay.subtitleY, overlay.subtitleSize))))
+        }
+        val compositionBuilder = Composition.Builder(
             EditedMediaItemSequence.withVideoFrom(videoItems),
             EditedMediaItemSequence.withAudioFrom(audioItems),
-        ).build()
+        )
+        if (compositionEffects.isNotEmpty()) {
+            compositionBuilder.setEffects(Effects(emptyList(), compositionEffects))
+        }
+        val composition = compositionBuilder.build()
 
         val videoBitrate = if (targetShort >= 1080) 5_000_000 else 2_500_000
         runTransformer(context, composition, outFile, videoBitrate,
