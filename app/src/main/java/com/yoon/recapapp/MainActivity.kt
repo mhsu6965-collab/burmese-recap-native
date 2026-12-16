@@ -4,10 +4,16 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.content.res.ColorStateList
+import android.view.ViewOutlineProvider
+import android.graphics.Outline
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -17,6 +23,8 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.VideoView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -57,6 +65,19 @@ class MainActivity : Activity() {
     private lateinit var scriptEditor: EditText
     private lateinit var logText: TextView
     private lateinit var openButton: Button
+    private lateinit var videoView: VideoView
+    private lateinit var previewOverlay: PreviewOverlayView
+    private lateinit var previewSeek: SeekBar
+    private lateinit var playButton: Button
+    private lateinit var blurCheck: CheckBox
+    private lateinit var blurTopSeek: SeekBar
+    private lateinit var blurHeightSeek: SeekBar
+    private lateinit var blurLabel: TextView
+    private lateinit var subCheck: CheckBox
+    private lateinit var subYSeek: SeekBar
+    private lateinit var subSizeSeek: SeekBar
+    private lateinit var subLabel: TextView
+    private val previewHandler = Handler(Looper.getMainLooper())
 
     private val clipOptions = listOf(3, 5, 8)
     private val resOptions = listOf(720, 1080)
@@ -82,6 +103,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        previewHandler.removeCallbacksAndMessages(null)
+        runCatching { videoView.stopPlayback() }
         PipelineState.removeListener(stateListener)
         saveSettings()
         super.onDestroy()
@@ -91,19 +114,55 @@ class MainActivity : Activity() {
     private fun buildUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(24))
+            setPadding(dp(14), dp(14), dp(14), dp(24))
+            setBackgroundColor(Color.rgb(238, 243, 241))
         }
+        var currentCard: LinearLayout? = null
         fun add(v: View, topMargin: Int = 8) {
-            root.addView(v, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+            val parent = currentCard ?: root
+            parent.addView(v, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
                 .apply { this.topMargin = dp(topMargin) })
+        }
+        fun card(title: String) {
+            val layout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(Color.WHITE, 18f, Color.rgb(220, 230, 226))
+                setPadding(dp(16), dp(14), dp(16), dp(16))
+                elevation = dp(2).toFloat()
+            }
+            root.addView(layout, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                .apply { topMargin = dp(14) })
+            currentCard = layout
+            val titleView = TextView(this).apply {
+                text = title; textSize = 16f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.rgb(11, 61, 52))
+            }
+            layout.addView(titleView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         fun label(text: String, size: Float = 15f, bold: Boolean = false) = TextView(this).apply {
             this.text = text; textSize = size
             if (bold) setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.rgb(20, 20, 20))
+            setTextColor(Color.rgb(38, 50, 47))
         }
         fun button(text: String, onClick: () -> Unit) = Button(this).apply {
             this.text = text; isAllCaps = false; textSize = 15f
+            background = rounded(Color.rgb(226, 239, 235), 14f)
+            setTextColor(Color.rgb(11, 61, 52))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            stateListAnimator = null
+            setOnClickListener { onClick() }
+        }
+        fun primaryButton(text: String, onClick: () -> Unit) = Button(this).apply {
+            this.text = text; isAllCaps = false; textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.rgb(14, 124, 102), Color.rgb(11, 85, 72))
+            ).apply { cornerRadius = dp(14).toFloat() }
+            setTextColor(Color.WHITE)
+            setPadding(dp(12), dp(13), dp(12), dp(13))
+            stateListAnimator = null
             setOnClickListener { onClick() }
         }
         fun row(vararg views: View): LinearLayout {
@@ -115,22 +174,106 @@ class MainActivity : Activity() {
             return layout
         }
 
-        add(label("🎬 Recap App", 24f, bold = true), 0)
-        add(label("Video → Gemini script (မြင်ကွင်းအချိန်တွဲ) → Edge TTS → ရုပ်+အသံ ကိုက်အောင် ပေါင်းထုတ်", 13f), 2)
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.rgb(14, 124, 102), Color.rgb(8, 47, 40))
+            ).apply { cornerRadius = dp(20).toFloat() }
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            elevation = dp(3).toFloat()
+        }
+        header.addView(TextView(this).apply {
+            text = "🎬 Recap App"; textSize = 26f
+            setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE)
+        })
+        header.addView(TextView(this).apply {
+            text = "Video → မြင်ကွင်းအချိန်တွဲ script → Edge TTS → ရုပ်+အသံ ကိုက်အောင် ပေါင်းထုတ်"
+            textSize = 13f; setTextColor(Color.rgb(200, 232, 222))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+        root.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        add(button("📁 Video ရွေးမယ်") { pickVideo() }, 16)
+        card("၁။ Video")
+        add(primaryButton("📁  Video ရွေးမယ်") { pickVideo() }, 12)
         videoInfoText = label("Video မရွေးရသေးပါ", 14f)
         add(videoInfoText, 4)
 
-        add(label("Gemini API key (ဖုန်းထဲမှာပဲ သိမ်းတယ်)", 14f, bold = true), 16)
+        // ---- Preview with draggable blur band + subtitle position ----
+        add(label("Preview — BLUR နဲ့ စာတန်းကို လက်နဲ့ ဆွဲရွှေ့လို့ရတယ်", 14f, bold = true), 14)
+        val previewFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(16).toFloat())
+                }
+            }
+            clipToOutline = true
+        }
+        videoView = VideoView(this)
+        previewOverlay = PreviewOverlayView(this)
+        previewFrame.addView(videoView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        previewFrame.addView(previewOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        (currentCard ?: root).addView(previewFrame,
+            LinearLayout.LayoutParams(MATCH_PARENT, dp(240)).apply { topMargin = dp(4) })
+        previewOverlay.onMoved = { blurTop, subY ->
+            blurTopSeek.progress = (blurTop * 100).toInt()
+            subYSeek.progress = (subY * 100).toInt()
+            updateOverlayLabels()
+            saveSettings()
+        }
+        previewSeek = SeekBar(this).apply { max = 1000 }
+        previewSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser && videoView.duration > 0) {
+                    videoView.seekTo(videoView.duration * progress / 1000)
+                }
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {}
+        })
+        playButton = button("▶ Preview ဖွင့်") { togglePreview() }
+        add(row(playButton, previewSeek), 4)
+
+        card("၂။ Blur + မြန်မာစာတန်းထိုး")
+        blurCheck = CheckBox(this).apply { text = "မူလစာတန်း Blur ဖုံးမယ်"; isChecked = true }
+        subCheck = CheckBox(this).apply { text = "မြန်မာစာတန်းထိုး ထည့်မယ်"; isChecked = true }
+        add(row(blurCheck, subCheck), 8)
+        blurLabel = label("", 13f)
+        blurTopSeek = SeekBar(this).apply { max = 95 }
+        blurHeightSeek = SeekBar(this).apply { max = 30 }
+        add(blurLabel, 6); add(blurTopSeek, 0); add(blurHeightSeek, 0)
+        subLabel = label("", 13f)
+        subYSeek = SeekBar(this).apply { max = 100 }
+        subSizeSeek = SeekBar(this).apply { max = 20 }
+        add(subLabel, 6); add(subYSeek, 0); add(subSizeSeek, 0)
+        val overlayListener = object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                syncOverlayFromControls(); updateOverlayLabels()
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) { saveSettings() }
+        }
+        listOf(blurTopSeek, blurHeightSeek, subYSeek, subSizeSeek)
+            .forEach { it.setOnSeekBarChangeListener(overlayListener) }
+        blurCheck.setOnCheckedChangeListener { _, _ -> syncOverlayFromControls(); saveSettings() }
+        subCheck.setOnCheckedChangeListener { _, _ -> syncOverlayFromControls(); saveSettings() }
+
+        card("၃။ ဆက်တင်")
+        add(label("Gemini API key (ဖုန်းထဲမှာပဲ သိမ်းတယ်)", 14f, bold = true), 12)
         apiKeyInput = EditText(this).apply {
             hint = "AIza…"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setSingleLine(true)
+            background = rounded(Color.rgb(244, 248, 246), 12f, Color.rgb(210, 224, 218))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         add(apiKeyInput, 2)
         add(label("Model (quota ထိရင် flash-lite ပြောင်းသုံးလို့ရ)", 14f, bold = true))
-        modelInput = EditText(this).apply { setSingleLine(true) }
+        modelInput = EditText(this).apply {
+            setSingleLine(true)
+            background = rounded(Color.rgb(244, 248, 246), 12f, Color.rgb(210, 224, 218))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
         add(modelInput, 2)
 
         clipSpinner = spinner(clipOptions.map { "Clip $it မိနစ်" })
@@ -159,7 +302,8 @@ class MainActivity : Activity() {
         }
         add(resumeCheck, 10)
 
-        add(button("▶ အစအဆုံး တစ်ခါတည်း လုပ်မယ်") { startPipeline(PipelineService.ACTION_ALL) }, 16)
+        card("၄။ လုပ်မယ်")
+        add(primaryButton("▶  အစအဆုံး တစ်ခါတည်း လုပ်မယ်") { startPipeline(PipelineService.ACTION_ALL) }, 12)
         add(row(
             button("1) Script ထုတ်") { startPipeline(PipelineService.ACTION_SCRIPT) },
             button("2) အသံထုတ်") { saveScriptEdits(showToast = false); startPipeline(PipelineService.ACTION_TTS) },
@@ -170,19 +314,26 @@ class MainActivity : Activity() {
         ), 6)
         add(button("⏹ ရပ်") { PipelineService.cancel(this) }, 6)
 
-        statusText = label("အဆင်သင့်", 15f, bold = true)
+        statusText = label("အဆင်သင့်", 15f, bold = true).apply {
+            setTextColor(Color.rgb(14, 124, 102))
+        }
         add(statusText, 16)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; progress = 0
+            progressTintList = ColorStateList.valueOf(Color.rgb(14, 124, 102))
+            progressBackgroundTintList = ColorStateList.valueOf(Color.rgb(220, 230, 226))
         }
         add(progressBar, 4)
 
-        add(label("Script (မြင်ကွင်းအလိုက် — ပြင်ပြီးရင် သိမ်းပါ)", 14f, bold = true), 16)
+        card("၅။ Script ပြင်မယ်")
+        add(label("မြင်ကွင်းအလိုက် — ပြင်ပြီးရင် သိမ်းပါ", 13f), 6)
         scriptEditor = EditText(this).apply {
             hint = "Script ထုတ်ပြီးရင် ဒီမှာ ပေါ်လာမယ်။ [[အပိုင်း …]] marker လိုင်းတွေကို မဖျက်ပါနဲ့။"
             gravity = Gravity.TOP
             minLines = 10
             textSize = 14f
+            background = rounded(Color.rgb(250, 251, 248), 12f, Color.rgb(220, 230, 226))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         add(scriptEditor, 2)
         add(row(
@@ -194,11 +345,15 @@ class MainActivity : Activity() {
         openButton.visibility = View.GONE
         add(openButton, 10)
 
-        add(label("Log", 14f, bold = true), 16)
+        card("Log")
         logText = TextView(this).apply {
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
+            setTextColor(Color.rgb(200, 230, 201))
+            background = rounded(Color.rgb(16, 32, 28), 12f)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            minLines = 4
         }
         add(logText, 2)
 
@@ -208,12 +363,29 @@ class MainActivity : Activity() {
     private fun spinner(items: List<String>): Spinner = Spinner(this).apply {
         adapter = ArrayAdapter(this@MainActivity,
             android.R.layout.simple_spinner_dropdown_item, items)
+        background = rounded(Color.rgb(244, 248, 246), 12f, Color.rgb(210, 224, 218))
+        setPadding(dp(12), dp(10), dp(12), dp(10))
     }
+
+    private fun rounded(color: Int, radiusDp: Float, strokeColor: Int? = null) =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(radiusDp.toInt()).toFloat()
+            if (strokeColor != null) setStroke(dp(1), strokeColor)
+        }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     // ---------------- settings ----------------
+    private fun tintControls() {
+        val teal = ColorStateList.valueOf(Color.rgb(14, 124, 102))
+        listOf(speedSeek, pitchSeek, blurTopSeek, blurHeightSeek, subYSeek, subSizeSeek, previewSeek)
+            .forEach { it.progressTintList = teal; it.thumbTintList = teal }
+        listOf(blurCheck, subCheck, resumeCheck).forEach { it.buttonTintList = teal }
+    }
+
     private fun restoreSettings() {
+        tintControls()
         apiKeyInput.setText(Settings.apiKey(this))
         modelInput.setText(Settings.model(this))
         clipSpinner.setSelection(clipOptions.indexOf(Settings.clipMinutes(this)).coerceAtLeast(0))
@@ -223,6 +395,14 @@ class MainActivity : Activity() {
         speedSeek.progress = Settings.rate(this) + 50
         pitchSeek.progress = Settings.pitch(this) + 50
         resumeCheck.isChecked = Settings.resume(this)
+        blurCheck.isChecked = Settings.blurEnabled(this)
+        blurTopSeek.progress = (Settings.blurTop(this) * 100).toInt()
+        blurHeightSeek.progress = (Settings.blurHeight(this) * 100).toInt()
+        subCheck.isChecked = Settings.subtitleEnabled(this)
+        subYSeek.progress = (Settings.subtitleY(this) * 100).toInt()
+        subSizeSeek.progress = (Settings.subtitleSize(this) - 12).coerceIn(0, 20)
+        syncOverlayFromControls()
+        updateOverlayLabels()
         updateSeekLabels()
     }
 
@@ -245,6 +425,15 @@ class MainActivity : Activity() {
             pitch = pitchSeek.progress - 50,
             resume = resumeCheck.isChecked,
             videoUri = videoUri?.toString(),
+        )
+        Settings.saveOverlay(
+            this,
+            blurOn = blurCheck.isChecked,
+            blurTop = blurTopSeek.progress / 100f,
+            blurH = blurHeightSeek.progress.coerceAtLeast(3) / 100f,
+            subOn = subCheck.isChecked,
+            subY = subYSeek.progress / 100f,
+            subSize = subSizeSeek.progress + 12,
         )
     }
 
@@ -278,8 +467,57 @@ class MainActivity : Activity() {
         videoUri = uri
         videoInfo = runCatching { probeVideo(this, uri) }.getOrNull()
         videoInfoText.text = videoInfo?.summary() ?: "Video ဖတ်မရပါ"
+        videoInfo?.let { info ->
+            if (info.height > 0) previewOverlay.videoAspect = info.width.toFloat() / info.height
+            previewOverlay.invalidate()
+        }
+        runCatching {
+            videoView.setVideoURI(uri)
+            videoView.setOnPreparedListener { mp ->
+                mp.isLooping = true
+                videoView.seekTo(1000)
+                startPreviewTicker()
+            }
+        }
         saveSettings()
         loadScriptIntoEditor()
+    }
+
+    private fun syncOverlayFromControls() {
+        previewOverlay.blurEnabled = blurCheck.isChecked
+        previewOverlay.blurTop = blurTopSeek.progress / 100f
+        previewOverlay.blurHeight = blurHeightSeek.progress.coerceAtLeast(3) / 100f
+        previewOverlay.subtitleEnabled = subCheck.isChecked
+        previewOverlay.subtitleY = subYSeek.progress / 100f
+        previewOverlay.subtitleSize = subSizeSeek.progress + 12
+        previewOverlay.invalidate()
+    }
+
+    private fun updateOverlayLabels() {
+        blurLabel.text = "Blur နေရာ: အပေါ်က ${blurTopSeek.progress}%  •  အမြင့်: ${blurHeightSeek.progress.coerceAtLeast(3)}%"
+        subLabel.text = "စာတန်းနေရာ: အပေါ်က ${subYSeek.progress}%  •  စာလုံးအရွယ်: ${subSizeSeek.progress + 12}"
+    }
+
+    private fun togglePreview() {
+        if (videoUri == null) { toast("Video အရင် ရွေးပါ"); return }
+        if (videoView.isPlaying) {
+            videoView.pause(); playButton.text = "▶ Preview ဖွင့်"
+        } else {
+            videoView.start(); playButton.text = "⏸ ရပ်"
+            startPreviewTicker()
+        }
+    }
+
+    private fun startPreviewTicker() {
+        previewHandler.removeCallbacksAndMessages(null)
+        previewHandler.post(object : Runnable {
+            override fun run() {
+                if (videoView.duration > 0) {
+                    previewSeek.progress = videoView.currentPosition * 1000 / videoView.duration
+                }
+                if (videoView.isPlaying) previewHandler.postDelayed(this, 500)
+            }
+        })
     }
 
     private fun startPipeline(action: String) {
@@ -291,6 +529,7 @@ class MainActivity : Activity() {
             action != PipelineService.ACTION_TTS) {
             toast("Gemini API key အရင် ထည့်ပါ"); return
         }
+        if (videoView.isPlaying) { videoView.pause(); playButton.text = "▶ Preview ဖွင့်" }
         PipelineState.clearLog()
         PipelineService.start(this, action, uri)
     }
